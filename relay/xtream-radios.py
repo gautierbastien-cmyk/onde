@@ -360,7 +360,7 @@ class H(BaseHTTPRequestHandler):
             return api, ""
 
         def recognize():
-            """Premier essai dès 4 s de son, puis sur 8 s (deux extraits) ; ensuite toutes les 30 s."""
+            """Premier essai dès 4 s de son, puis sur 12 s ; ensuite toutes les 30 s."""
             if not shazam_sig:
                 return
             tries = 0
@@ -369,7 +369,7 @@ class H(BaseHTTPRequestHandler):
                     stop.wait(30)
                     continue
                 done = sorted(recdir.glob("r*.raw"), key=lambda f: f.stat().st_mtime)[:-1]  # le dernier est en cours
-                want = 1 if tries == 0 else 2
+                want = 1 if tries == 0 else 3  # 4 s, puis 12 s (DJ sets mixés : il faut plus de son)
                 if len(done) < want:
                     stop.wait(0.5)
                     continue
@@ -389,7 +389,9 @@ class H(BaseHTTPRequestHandler):
                     print(f"non reconnu {n} à {time.time() - t0:.1f} s ({len(pcm) // 32000} s de son)", file=sys.stderr, flush=True)
                 tries += 1
                 # échec au démarrage : nouvel essai dès l'extrait suivant ; sinon rythme normal
-                stop.wait(30 if ok or tries > 4 else 4)
+                stop.wait(30 if ok or tries > 6 else 4)  # 4 s : un extrait neuf à chaque essai
+                if ok:
+                    tries = 0  # morceau suivant : on repart sur un extrait court
 
         def refresh():
             last = (title, "")
