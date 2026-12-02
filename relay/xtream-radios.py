@@ -12,6 +12,7 @@ Dans le lecteur : serveur http(s)://hôte[:port], identifiant au choix, mot de p
 import base64
 import json
 import os
+import struct
 import subprocess
 import uuid
 import re
@@ -406,6 +407,19 @@ def cover_now(n):
     return cover_cache[url]
 
 
+def id3_tag(title, jpeg):
+    """En-tête ID3v2.3 : titre + image (APIC). Les lecteurs bâtis sur ffmpeg l'affichent comme une pochette."""
+    def frame(fid, data):
+        return fid.encode() + struct.pack(">I", len(data)) + b"\0\0" + data
+    body = b""
+    if title:
+        body += frame("TIT2", b"\x01" + title.encode("utf-16"))
+    if jpeg:
+        body += frame("APIC", b"\x00image/jpeg\x00\x03\x00" + jpeg)
+    n = len(body)
+    return b"ID3\x03\x00\x00" + bytes([(n >> 21) & 127, (n >> 14) & 127, (n >> 7) & 127, n & 127]) + body
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -541,6 +555,50 @@ class H(BaseHTTPRequestHandler):
                 f.unlink(missing_ok=True)
             recdir.rmdir()
 
+    def proxy(self, n, i):
+        """Flux audio relayé tel quel, précédé d'un en-tête ID3 portant l'écran de lecture (lancement rapide)."""
+        req = urllib.request.Request(i["url"], headers={"User-Agent": "VLC/3.0.20 LibVLC/3.0.20"})
+        try:
+            up = urllib.request.urlopen(req, timeout=10)
+        except Exception:
+            return self.send(302, headers=[("Location", i["url"])])
+        ctype = (up.headers.get("Content-Type") or "audio/mpeg").split(";")[0].strip().lower()
+        tag = b""
+        if ctype in ("audio/mpeg", "audio/mp3", "audio/aac", "audio/aacp", "audio/x-aac"):
+            title = current_title(n)
+            r = recog.get(n)
+            fresh = r and time.time() - r[0] < RECOG_TTL
+            try:
+                logo = logo_bytes(n)
+                cov = cover_now(n)
+                img = (tuile_radio.ecran_lecture(logo, i["name"], r[1] if fresh else title, "flou", cov) if logo
+                       else tuile_radio.ecran_sans_logo(i["name"], title))
+            except Exception:
+                img = None
+            tag = id3_tag(r[1] if fresh else (title or i["name"]), img)
+        self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if tag:
+                self.wfile.write(tag)
+            last = 0
+            while True:
+                chunk = up.read1(16384)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                if time.time() - last > 30:  # écoute en cours : l'écoute Shazam continue
+                    touch(n)
+                    last = time.time()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            up.close()
+
     def do_HEAD(self):
         self.do_GET()
 
@@ -579,11 +637,13 @@ class H(BaseHTTPRequestHandler):
             i = ensure(v)["byid"].get(n)
             if not i:
                 return self.send(404, {"error": "inconnu"})
-            if VIDEO_FLAG.exists():
+            hls = re.search(r"\.m3u8?(\?|$)", i["url"])
+            if VIDEO_FLAG.exists() or hls:  # HLS : pas d'en-tête ID3 possible, on passe par la vidéo
                 return self.video(n, i)
-            if self.command == "GET":
-                start_listener(n, i)
-            return self.send(302, headers=[("Location", i["url"])])
+            if self.command != "GET":
+                return self.send(200, b"", "audio/mpeg")
+            start_listener(n, i)
+            return self.proxy(n, i)
 
         name = path.rsplit("/", 1)[-1]
         v = variant_of(q.get("password"))
