@@ -290,6 +290,122 @@ def epg_now(n):
              "start_timestamp": str(start), "stop_timestamp": str(end), "now_playing": 1, "has_archive": 0}]
 
 
+def recognition_loop(n, i, recdir, stop, t0, on_result=lambda: None):
+    """Shazam sur les extraits PCM de recdir : dès 4 s de son, puis sur 12 s ; ensuite toutes les 30 s."""
+    if not shazam_sig:
+        return
+    tries = 0
+    while not stop.is_set():
+        if rf_now.get(i["url"], (False, ""))[0]:  # Radio France donne déjà morceau et pochette
+            stop.wait(30)
+            continue
+        done = sorted(recdir.glob("r*.raw"), key=lambda f: f.stat().st_mtime)[:-1]  # le dernier est en cours
+        want = 1 if tries == 0 else 3  # 4 s, puis 12 s (DJ sets mixés : il faut plus de son)
+        if len(done) < want:
+            stop.wait(0.5)
+            continue
+        pcm = b"".join(f.read_bytes() for f in done[-want:])
+        ok = False
+        try:
+            r = shazam_sig.recognize(pcm)
+            if r and r["title"]:
+                t = f"{r['artist']} - {r['title']}" if r["artist"] else r["title"]
+                recog[n] = (time.time(), t, r["cover"])
+                print(f"reconnu {n} en {time.time() - t0:.1f} s : {t}", file=sys.stderr, flush=True)
+                on_result()
+                ok = True
+        except Exception as e:
+            print("shazam", n, e, file=sys.stderr, flush=True)
+        if not ok:
+            print(f"non reconnu {n} à {time.time() - t0:.1f} s ({len(pcm) // 32000} s de son)", file=sys.stderr, flush=True)
+        tries += 1
+        stop.wait(30 if ok or tries > 6 else 4)  # échec au démarrage : nouvel extrait toutes les 4 s
+        if ok:
+            tries = 0  # morceau suivant : on repart sur un extrait court
+
+
+# ——— Écoute en parallèle (lecture directe) : le Pi écoute la radio en son seul pour la reconnaître ———
+LISTEN_IDLE = 600  # arrêt sans nouvelles du lecteur (image ou guide redemandés) depuis 10 min
+listeners = {}  # stream_id -> {"last": instant, "stop": Event}
+listen_lock = threading.Lock()
+
+
+def touch(n):
+    l = listeners.get(n)
+    if l:
+        l["last"] = time.time()
+
+
+def start_listener(n, i):
+    """Une seule radio écoutée à la fois : lancer celle-ci arrête les autres."""
+    with listen_lock:
+        for k, l in list(listeners.items()):
+            if k != n:
+                l["stop"].set()
+        if n in listeners and not listeners[n]["stop"].is_set():
+            touch(n)
+            return
+        stop = threading.Event()
+        listeners[n] = {"last": time.time(), "stop": stop}
+    threading.Thread(target=listen, args=(n, i, stop), daemon=True).start()
+
+
+def listen(n, i, stop):
+    recdir = CACHE / f"rec-{n}-{uuid.uuid4().hex[:8]}"
+    recdir.mkdir(exist_ok=True)
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+           "-user_agent", "VLC/3.0.20 LibVLC/3.0.20", "-reconnect", "1", "-reconnect_streamed", "1",
+           "-reconnect_delay_max", "5", "-i", i["url"],
+           "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "segment",
+           "-segment_time", "4", "-segment_format", "s16le", "-segment_wrap", "5", str(recdir / "r%d.raw")]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    t0 = time.time()
+    threading.Thread(target=recognition_loop, args=(n, i, recdir, stop, t0), daemon=True).start()
+    try:
+        while not stop.wait(5):
+            if proc.poll() is not None:  # flux coupé : on relance
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if time.time() - listeners.get(n, {"last": 0})["last"] > LISTEN_IDLE:
+                break
+    finally:
+        stop.set()
+        proc.kill()
+        proc.wait()
+        with listen_lock:
+            if listeners.get(n, {}).get("stop") is stop:
+                del listeners[n]
+        for f in recdir.glob("*"):
+            f.unlink(missing_ok=True)
+        recdir.rmdir()
+        print(f"écoute arrêtée {n}", file=sys.stderr, flush=True)
+
+
+cover_cache = {}
+
+
+def cover_now(n):
+    """Pochette du morceau en cours (Shazam ou Radio France), en octets, sinon None."""
+    i = info(n)
+    url = ""
+    if i and rf_now.get(i["url"], (False, ""))[0]:
+        url = rf_now[i["url"]][1]
+    else:
+        r = recog.get(n)
+        if r and time.time() - r[0] < RECOG_TTL:
+            url = r[2]
+    if not url:
+        return None
+    if url not in cover_cache:
+        if len(cover_cache) > 20:
+            cover_cache.clear()
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            cover_cache[url] = urllib.request.urlopen(req, timeout=8).read()
+        except Exception:
+            return None
+    return cover_cache[url]
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -383,38 +499,7 @@ class H(BaseHTTPRequestHandler):
             return api, ""
 
         def recognize():
-            """Premier essai dès 4 s de son, puis sur 12 s ; ensuite toutes les 30 s."""
-            if not shazam_sig:
-                return
-            tries = 0
-            while not stop.is_set():
-                if rf_now.get(i["url"], (False, ""))[0]:
-                    stop.wait(30)
-                    continue
-                done = sorted(recdir.glob("r*.raw"), key=lambda f: f.stat().st_mtime)[:-1]  # le dernier est en cours
-                want = 1 if tries == 0 else 3  # 4 s, puis 12 s (DJ sets mixés : il faut plus de son)
-                if len(done) < want:
-                    stop.wait(0.5)
-                    continue
-                pcm = b"".join(f.read_bytes() for f in done[-want:])
-                ok = False
-                try:
-                    r = shazam_sig.recognize(pcm)
-                    if r and r["title"]:
-                        t = f"{r['artist']} - {r['title']}" if r["artist"] else r["title"]
-                        recog[n] = (time.time(), t, r["cover"])
-                        print(f"reconnu {n} en {time.time() - t0:.1f} s : {t}", file=sys.stderr, flush=True)
-                        changed.set()
-                        ok = True
-                except Exception as e:
-                    print("shazam", n, e, file=sys.stderr, flush=True)
-                if not ok:
-                    print(f"non reconnu {n} à {time.time() - t0:.1f} s ({len(pcm) // 32000} s de son)", file=sys.stderr, flush=True)
-                tries += 1
-                # échec au démarrage : nouvel essai dès l'extrait suivant ; sinon rythme normal
-                stop.wait(30 if ok or tries > 6 else 4)  # 4 s : un extrait neuf à chaque essai
-                if ok:
-                    tries = 0  # morceau suivant : on repart sur un extrait court
+            recognition_loop(n, i, recdir, stop, t0, changed.set)
 
         def refresh():
             last = (title, "")
@@ -474,9 +559,13 @@ class H(BaseHTTPRequestHandler):
         m = re.match(r"^" + IMG + r"(\d+)\.jpg$", path)
         if m:
             n = int(m.group(1))
+            touch(n)
+            cov = cover_now(n) if n in listeners else None
+            if cov:  # en écoute : pochette du morceau en cours
+                return self.send(200, cov, "image/jpeg", [("Cache-Control", "no-cache")])
             f = vignette(n)
             if f:
-                return self.send(200, f.read_bytes(), "image/jpeg", [("Cache-Control", "public, max-age=604800")])
+                return self.send(200, f.read_bytes(), "image/jpeg", [("Cache-Control", "no-cache")])
             i = info(n)
             return self.send(302, headers=[("Location", i["logo"])]) if i and i["logo"] else self.send(404, {"error": "inconnu"})
 
@@ -492,6 +581,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(404, {"error": "inconnu"})
             if VIDEO_FLAG.exists():
                 return self.video(n, i)
+            if self.command == "GET":
+                start_listener(n, i)
             return self.send(302, headers=[("Location", i["url"])])
 
         name = path.rsplit("/", 1)[-1]
@@ -526,6 +617,7 @@ class H(BaseHTTPRequestHandler):
                                        for s in state["streams"] if not c or s["category_id"] == c])
             if action in ("get_short_epg", "get_simple_data_table"):
                 n = int(q.get("stream_id") or 0)
+                touch(n)
                 return self.send(200, {"epg_listings": epg_now(n) if info(n) else []})
             return self.send(200, [])  # films, séries : rien
         if name == "get.php":
