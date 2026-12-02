@@ -9,8 +9,11 @@ la lecture redirige (302) vers le vrai flux.
 
 Dans le lecteur : serveur http(s)://hôte[:port], identifiant au choix, mot de passe = celui du fichier.
 """
+import base64
 import json
 import os
+import subprocess
+import uuid
 import re
 import sys
 import threading
@@ -21,6 +24,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tuile_radio  # noqa: E402
+
 RAW = "https://raw.githubusercontent.com/gautierbastien-cmyk/radios-fr/main/"
 # Mot de passe seul : playlist complète ; mot de passe suivi de « -courte » : playlist courte (75 radios),
 # pour les lecteurs qui peinent à afficher 2 600 radios (Octo+ se fige dans sa rubrique Radios).
@@ -30,6 +36,14 @@ PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8496
 SECRET_FILE = Path.home() / "onde-relais" / ".xtream"
 PASSWORD = SECRET_FILE.read_text().strip() if SECRET_FILE.exists() else os.environ.get("XTREAM_PASSWORD", "onde")
 REFRESH = 6 * 3600
+CACHE = Path.home() / "onde-relais" / "xtream-cache"
+# Fichier présent : la lecture passe par le Pi et devient une vidéo (image + titre en cours) ; absent : redirection directe
+VIDEO_FLAG = Path.home() / "onde-relais" / ".xtream-video"
+IMG = "/radios/img/"  # sous /radios/* pour la route Caddy
+CACHE.mkdir(parents=True, exist_ok=True)
+gen = threading.Semaphore(2)  # le Pi 3 est vite à genoux
+icy_sem = threading.Semaphore(4)
+titles = {}  # stream_id -> (instant, titre)
 
 states = {k: {"at": 0, "cats": [], "streams": [], "byid": {}, "m3u": b""} for k in PLAYLISTS}
 lock = threading.Lock()
@@ -57,13 +71,15 @@ def load(variant):
         n = sid(url)
         if n in byid:
             continue
-        byid[n] = url
+        byid[n] = {"url": url, "logo": attr("tvg-logo"), "name": l.rsplit(",", 1)[-1].strip()}
         streams.append({
             "num": len(streams) + 1, "name": l.rsplit(",", 1)[-1].strip(), "stream_type": "radio_streams",
             "stream_id": n, "stream_icon": attr("tvg-logo"), "epg_channel_id": attr("tvg-id") or None,
             "added": "1764633600", "is_adult": 0, "category_id": cats[group], "category_ids": [int(cats[group])],
             "custom_sid": "", "tv_archive": 0, "direct_source": "", "tv_archive_duration": 0,
         })
+    if variant == "-courte":  # vignettes préparées d'avance pour la liste courte
+        threading.Thread(target=lambda: [vignette(s["stream_id"]) for s in streams], daemon=True).start()
     with lock:
         states[variant].update(at=time.time(), byid=byid, streams=streams, m3u=text.encode(),
                      cats=[{"category_id": c, "category_name": g, "parent_id": 0} for g, c in cats.items()])
@@ -81,6 +97,164 @@ def ensure(variant):
 
 def variant_of(password):
     return next((v for v in PLAYLISTS if password == PASSWORD + v), None)
+
+
+def info(n):
+    for st in states.values():
+        if n in st["byid"]:
+            return st["byid"][n]
+    return None
+
+
+def logo_bytes(n):
+    f = CACHE / f"logo-{n}"
+    if f.exists():
+        return f.read_bytes()
+    i = info(n)
+    if not i or not i["logo"]:
+        return None
+    req = urllib.request.Request(i["logo"], headers={"User-Agent": "Mozilla/5.0"})
+    data = urllib.request.urlopen(req, timeout=10).read()
+    f.write_bytes(data)
+    return data
+
+
+def vignette(n):
+    """Vignette 16:9 floutée, générée une fois puis gardée sur disque. None si impossible."""
+    f = CACHE / f"v-{n}.jpg"
+    if f.exists():
+        return f
+    try:
+        with gen:
+            if not f.exists():
+                data = logo_bytes(n)
+                if not data:
+                    return None
+                tmp = f.with_suffix(".tmp")
+                tmp.write_bytes(tuile_radio.vignette(data, "flou"))
+                os.replace(tmp, f)
+        return f
+    except Exception as e:
+        print("vignette", n, e, file=sys.stderr, flush=True)
+        return None
+
+
+def read_icy_title(url):
+    """Titre ICY. Les pubs de début (preroll) ont un titre vide : on lit jusqu'à ~40 blocs."""
+    req = urllib.request.Request(url, headers={"Icy-MetaData": "1", "User-Agent": "VLC/3.0.20 LibVLC/3.0.20"})
+    with urllib.request.urlopen(req, timeout=8) as res:
+        metaint = int(res.headers.get("icy-metaint") or 0)
+        if not metaint:
+            return ""
+        deadline = time.time() + 30
+        for _ in range(40):
+            if time.time() > deadline:
+                break
+            res.read(metaint)
+            length = res.read(1)[0] * 16
+            if length:
+                m = re.search(r"StreamTitle='(.*?)';", res.read(length).decode("utf-8", "replace"), re.S)
+                if m and m.group(1).strip():
+                    return m.group(1).strip()
+    return ""
+
+
+RF = {"franceinter": 1, "francemusique": 4, "franceculture": 5, "mouv": 6, "fip": 7, "fiprock": 64, "fipjazz": 65,
+      "fipgroove": 66, "fipworld": 69, "fipnouveautes": 70, "fipreggae": 71, "fipelectro": 74, "fipmetal": 77, "fippop": 78}
+
+
+def get_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    return json.loads(urllib.request.urlopen(req, timeout=10).read())
+
+
+def radio_france_title(url):
+    m = re.match(r"https?://[^/]*radiofrance\.fr/([^/?]+)", url)
+    slug = re.sub(r"[-_.](hifi|midfi|lofi|aac|mp3|m3u8).*$", "", m.group(1), flags=re.I).replace("-", "").replace("_", "").lower() if m else ""
+    if slug not in RF:
+        return None
+    now = time.time()
+    steps = [s for s in get_json(f"https://api.radiofrance.fr/livemeta/pull/{RF[slug]}").get("steps", {}).values()
+             if s.get("start", 0) <= now <= s.get("end", 0)]
+    if not steps:
+        return ""
+    cur = max(steps, key=lambda s: s.get("depth") or 0)
+    if cur.get("embedType") == "song" and cur.get("title"):
+        artist = cur.get("performers") or cur.get("authors") or ""
+        title = cur["title"][:1].upper() + cur["title"][1:]
+        return f"{artist} - {title}" if artist else title
+    return cur.get("titreEmission") or cur.get("title") or ""  # émission en cours
+
+
+def nts_title(url):
+    m = re.search(r"ntslive\.net/stream(2?)$", url)
+    if not m:
+        return None
+    ch = get_json("https://www.nts.live/api/v2/live")["results"][1 if m.group(1) else 0]
+    return ch.get("now", {}).get("broadcast_title", "")
+
+
+def fetch_title(i):
+    url = i["url"]
+    for special in (radio_france_title, nts_title):
+        try:
+            r = special(url)
+        except Exception:
+            r = ""
+        if r is not None:
+            return r
+    if re.search(r"\.m3u8?(\?|$)", url):
+        return ""
+    try:
+        with icy_sem:
+            return read_icy_title(url)
+    except Exception:
+        return ""
+
+
+refreshing = set()
+
+
+def current_title(n, max_age=45, wait=False):
+    """Titre en cours (API Radio France, NTS ou ICY), en cache. Sans wait : réponse immédiate, mise à jour en fond."""
+    i = info(n)
+    if not i:
+        return ""
+    hit = titles.get(n)
+    if hit and time.time() - hit[0] < max_age:
+        return hit[1]
+
+    def refresh():
+        try:
+            title = fetch_title(i)
+            # « Radio X » ou slogan égal au nom de la radio : pas un vrai titre
+            if title and re.sub(r"\W", "", title.lower()) in re.sub(r"\W", "", i["name"].lower()):
+                title = ""
+            titles[n] = (time.time(), title)
+        finally:
+            refreshing.discard(n)
+
+    if wait:
+        refresh()
+        return titles.get(n, (0, ""))[1]
+    if n not in refreshing:
+        refreshing.add(n)
+        threading.Thread(target=refresh, daemon=True).start()
+    return hit[1] if hit else ""
+
+
+def epg_now(n):
+    title = current_title(n)
+    if not title:
+        return []
+    now = int(time.time())
+    start, end = now - now % 60, now - now % 60 + 600
+    fmt = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+    b64 = lambda s: base64.b64encode(s.encode()).decode()
+    artist, _, track = title.partition(" - ")
+    return [{"id": str(n), "epg_id": str(n), "title": b64(title), "lang": "fr", "start": fmt(start), "end": fmt(end),
+             "description": b64(f"{track or title} — {artist}" if track else title), "channel_id": str(n),
+             "start_timestamp": str(start), "stop_timestamp": str(end), "now_playing": 1, "has_archive": 0}]
 
 
 class H(BaseHTTPRequestHandler):
@@ -110,6 +284,68 @@ class H(BaseHTTPRequestHandler):
         host = self.headers.get("Host") or "localhost"
         return "http", host if ":" in host else f"{host}:{PORT}"  # certains lecteurs omettent le port
 
+    def video(self, n, i):
+        """Flux MPEG-TS : le son de la radio + une image (logo, nom, titre en cours) rafraîchie toutes les 15 s."""
+        if self.command == "HEAD":
+            return self.send(200, b"", "video/mp2t")
+        frame = CACHE / f"live-{n}-{uuid.uuid4().hex[:8]}.jpg"
+        try:
+            logo = logo_bytes(n)
+        except Exception:
+            logo = None
+
+        def render(title):
+            data = tuile_radio.ecran_lecture(logo, i["name"], title, "flou") if logo else tuile_radio.ecran_sans_logo(i["name"], title)
+            tmp = frame.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, frame)
+
+        title = titles.get(n, (0, ""))[1]
+        render(title)
+        current_title(n)  # lance la recherche du titre sans retarder le démarrage
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+               "-user_agent", "VLC/3.0.20 LibVLC/3.0.20", "-reconnect", "1", "-reconnect_streamed", "1",
+               "-reconnect_delay_max", "5", "-i", i["url"],
+               "-f", "image2", "-loop", "1", "-framerate", "1", "-i", str(frame),
+               "-map", "1:v", "-map", "0:a:0", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
+               "-pix_fmt", "yuv420p", "-r", "1", "-g", "2", "-c:a", "aac", "-b:a", "192k",
+               "-f", "mpegts", "pipe:1"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        stop = threading.Event()
+
+        def refresh():
+            last = title
+            while not stop.wait(15):
+                t = current_title(n, max_age=10, wait=True)
+                if t != last:
+                    last = t
+                    try:
+                        render(t)
+                    except Exception:
+                        pass
+
+        threading.Thread(target=refresh, daemon=True).start()
+        self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp2t")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            while True:
+                chunk = proc.stdout.read1(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            stop.set()
+            proc.kill()
+            proc.wait()
+            for f in (frame, frame.with_suffix(".tmp")):
+                f.unlink(missing_ok=True)
+
     def do_HEAD(self):
         self.do_GET()
 
@@ -124,14 +360,29 @@ class H(BaseHTTPRequestHandler):
             q.update({k: v[0] for k, v in parse_qs(self.rfile.read(n).decode()).items()})
         path = re.sub(r"^/+", "/", path)
 
+        # Vignettes : /radios/img/<id>.jpg
+        m = re.match(r"^" + IMG + r"(\d+)\.jpg$", path)
+        if m:
+            n = int(m.group(1))
+            f = vignette(n)
+            if f:
+                return self.send(200, f.read_bytes(), "image/jpeg", [("Cache-Control", "public, max-age=604800")])
+            i = info(n)
+            return self.send(302, headers=[("Location", i["logo"])]) if i and i["logo"] else self.send(404, {"error": "inconnu"})
+
         # Lecture : /live/<user>/<pass>/<id>.<ext> ou /<user>/<pass>/<id>
         m = re.match(r"^/(?:live/)?[^/]+/([^/]+)/(\d+)(?:\.\w+)?$", path)
         if m:
             v = variant_of(m.group(1))
             if v is None:
                 return self.send(403, {"error": "auth"})
-            url = ensure(v)["byid"].get(int(m.group(2)))
-            return self.send(302, headers=[("Location", url)]) if url else self.send(404, {"error": "inconnu"})
+            n = int(m.group(2))
+            i = ensure(v)["byid"].get(n)
+            if not i:
+                return self.send(404, {"error": "inconnu"})
+            if VIDEO_FLAG.exists():
+                return self.video(n, i)
+            return self.send(302, headers=[("Location", i["url"])])
 
         name = path.rsplit("/", 1)[-1]
         v = variant_of(q.get("password"))
@@ -159,9 +410,13 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, state["cats"])
             if action == "get_live_streams":
                 c = q.get("category_id")
-                return self.send(200, [s for s in state["streams"] if not c or s["category_id"] == c])
+                proto, host = self.base()
+                img = f"{proto}://{host}{IMG}"
+                return self.send(200, [dict(s, stream_icon=f"{img}{s['stream_id']}.jpg" if s["stream_icon"] else "")
+                                       for s in state["streams"] if not c or s["category_id"] == c])
             if action in ("get_short_epg", "get_simple_data_table"):
-                return self.send(200, {"epg_listings": []})
+                n = int(q.get("stream_id") or 0)
+                return self.send(200, {"epg_listings": epg_now(n) if info(n) else []})
             return self.send(200, [])  # films, séries : rien
         if name == "get.php":
             return self.send(200 if ok else 403, state["m3u"] if ok else b"", "audio/x-mpegurl")
