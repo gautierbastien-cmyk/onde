@@ -203,9 +203,32 @@ def nts_title(url):
     return ch.get("now", {}).get("broadcast_title", "")
 
 
+lot_cache = {"at": 0, "schedule": []}
+
+
+def lot_title(url):
+    """The Lot Radio : émission en cours d'après le programme intégré à sa page d'accueil (relu toutes les 15 min)."""
+    if "thelotradio.com" not in url:
+        return None
+    from datetime import datetime
+    if time.time() - lot_cache["at"] > 900:
+        req = urllib.request.Request("https://www.thelotradio.com/", headers={"User-Agent": "Mozilla/5.0"})
+        page = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "replace").replace('\\"', '"')
+        lot_cache["schedule"] = re.findall(r'"summary":"((?:[^"\\]|\\.)*)","(?:description":"(?:[^"\\]|\\.)*",")?start":"([^"]+)","end":"([^"]+)"', page)
+        lot_cache["at"] = time.time()
+    now = time.time()
+    for summary, start, end in lot_cache["schedule"]:
+        try:
+            if datetime.fromisoformat(start).timestamp() <= now < datetime.fromisoformat(end).timestamp():
+                return "Rediffusion" if summary.strip().upper() == "RESTREAM" else summary.strip()
+        except ValueError:
+            continue
+    return ""
+
+
 def fetch_title(i):
     url = i["url"]
-    for special in (radio_france_title, nts_title):
+    for special in (radio_france_title, nts_title, lot_title):
         try:
             r = special(url)
         except Exception:
