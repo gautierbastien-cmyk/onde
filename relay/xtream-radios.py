@@ -567,6 +567,15 @@ class H(BaseHTTPRequestHandler):
         if ctype in ("audio/mpeg", "audio/mp3", "audio/aac", "audio/aacp", "audio/x-aac"):
             title = current_title(n)
             r = recog.get(n)
+            api_song = rf_now.get(i["url"], (False, ""))[0]
+            if shazam_sig and not api_song and not (r and time.time() - r[0] < 60):
+                # l'image ne changera plus une fois envoyée : on attend le premier résultat Shazam (6 s max),
+                # pendant que le flux de la radio s'accumule (le lecteur le reçoit d'un coup ensuite)
+                deadline, asked = time.time() + 6, time.time()
+                while time.time() < deadline and not (recog.get(n) and recog[n][0] >= asked):
+                    time.sleep(0.2)
+                title = current_title(n)
+                r = recog.get(n)
             fresh = r and time.time() - r[0] < RECOG_TTL
             try:
                 logo = logo_bytes(n)
