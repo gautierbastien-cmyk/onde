@@ -98,16 +98,27 @@ def _fit_text(draw, text, font_path, size, max_w):
     return f, text + "…"
 
 
-def ecran_lecture(data, station, titre="", style="flou"):
-    """Image de l'écran de lecture : logo à gauche, nom de la radio et morceau en cours à droite."""
+def ecran_lecture(data, station, titre="", style="flou", cover=None):
+    """Image de l'écran de lecture : pochette (sinon logo) à gauche, radio et morceau en cours à droite."""
     logo = _logo(data)
-    canvas = backdrop(logo, style)
-    _place_logo(canvas, logo, 330, H // 2, 380, 36)
+    pochette = None
+    if cover:
+        try:
+            pochette = _logo(cover)
+        except Exception:
+            pochette = None
+    canvas = backdrop(pochette or logo, style)
+    _place_logo(canvas, pochette or logo, 330, H // 2, 380, 36 if not pochette else 20)
     d = ImageDraw.Draw(canvas)
     x, max_w = 580, W - 580 - 70
     pill = ImageFont.truetype(FONT_B, 22)
-    d.rounded_rectangle((x, 220, x + 150, 258), 19, fill=(230, 40, 60))
-    d.text((x + 75, 239), "EN DIRECT", font=pill, fill="white", anchor="mm")
+    px = x
+    if pochette:  # petit logo de la radio à côté de « EN DIRECT »
+        small = _rounded(_flat(logo, (255, 255, 255)).resize((56, 56), Image.LANCZOS), 12)
+        canvas.paste(small, (x, 211), small)
+        px = x + 72
+    d.rounded_rectangle((px, 220, px + 150, 258), 19, fill=(230, 40, 60))
+    d.text((px + 75, 239), "EN DIRECT", font=pill, fill="white", anchor="mm")
     f, t = _fit_text(d, station, FONT_B, 64, max_w)
     d.text((x, 290), t, font=f, fill="white")
     if titre:

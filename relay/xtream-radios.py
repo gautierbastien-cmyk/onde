@@ -27,6 +27,11 @@ from urllib.parse import parse_qs, quote
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tuile_radio  # noqa: E402
 
+try:
+    import shazam_sig  # numpy requis
+except Exception:
+    shazam_sig = None
+
 RAW = "https://raw.githubusercontent.com/gautierbastien-cmyk/radios-fr/main/"
 # Mot de passe seul : playlist complète ; mot de passe suivi de « -courte » : playlist courte (75 radios),
 # pour les lecteurs qui peinent à afficher 2 600 radios (Octo+ se fige dans sa rubrique Radios).
@@ -44,6 +49,9 @@ CACHE.mkdir(parents=True, exist_ok=True)
 gen = threading.Semaphore(2)  # le Pi 3 est vite à genoux
 icy_sem = threading.Semaphore(4)
 titles = {}  # stream_id -> (instant, titre)
+recog = {}  # stream_id -> (instant, titre, pochette) reconnus par Shazam pendant l'écoute
+rf_now = {}  # url -> (morceau en cours ?, pochette) d'après l'API Radio France
+RECOG_TTL = 300
 
 states = {k: {"at": 0, "cats": [], "streams": [], "byid": {}, "m3u": b""} for k in PLAYLISTS}
 lock = threading.Lock()
@@ -179,6 +187,7 @@ def radio_france_title(url):
     if not steps:
         return ""
     cur = max(steps, key=lambda s: s.get("depth") or 0)
+    rf_now[url] = (cur.get("embedType") == "song", cur.get("visual") or "")
     if cur.get("embedType") == "song" and cur.get("title"):
         artist = cur.get("performers") or cur.get("authors") or ""
         title = cur["title"][:1].upper() + cur["title"][1:]
@@ -244,7 +253,8 @@ def current_title(n, max_age=45, wait=False):
 
 
 def epg_now(n):
-    title = current_title(n)
+    r = recog.get(n)
+    title = r[1] if r and time.time() - r[0] < RECOG_TTL else current_title(n)
     if not title:
         return []
     now = int(time.time())
@@ -294,8 +304,24 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             logo = None
 
-        def render(title):
-            data = tuile_radio.ecran_lecture(logo, i["name"], title, "flou") if logo else tuile_radio.ecran_sans_logo(i["name"], title)
+        covers = {}
+
+        def cover_bytes(url):
+            if not url:
+                return None
+            if url not in covers:
+                try:
+                    covers.clear()
+                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                    covers[url] = urllib.request.urlopen(req, timeout=8).read()
+                except Exception:
+                    covers[url] = None
+            return covers[url]
+
+        def render(title, cover_url=""):
+            cov = cover_bytes(cover_url)
+            data = (tuile_radio.ecran_lecture(logo, i["name"], title, "flou", cov) if logo
+                    else tuile_radio.ecran_sans_logo(i["name"], title))
             tmp = frame.with_suffix(".tmp")
             tmp.write_bytes(data)
             os.replace(tmp, frame)
@@ -303,27 +329,61 @@ class H(BaseHTTPRequestHandler):
         title = titles.get(n, (0, ""))[1]
         render(title)
         current_title(n)  # lance la recherche du titre sans retarder le démarrage
+        recdir = CACHE / f"rec-{frame.stem}"
+        recdir.mkdir(exist_ok=True)
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
                "-user_agent", "VLC/3.0.20 LibVLC/3.0.20", "-reconnect", "1", "-reconnect_streamed", "1",
                "-reconnect_delay_max", "5", "-i", i["url"],
                "-f", "image2", "-loop", "1", "-framerate", "1", "-i", str(frame),
                "-map", "1:v", "-map", "0:a:0", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                "-pix_fmt", "yuv420p", "-r", "1", "-g", "2", "-c:a", "aac", "-b:a", "192k",
-               "-f", "mpegts", "pipe:1"]
+               "-f", "mpegts", "pipe:1",
+               # extraits de 12 s en PCM 16 kHz pour la reconnaissance
+               "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "segment",
+               "-segment_time", "12", "-segment_format", "s16le", "-segment_wrap", "3", str(recdir / "r%d.raw")]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         stop = threading.Event()
 
+        def shown():
+            """(titre, pochette) : morceau Radio France > reconnaissance récente > titre du flux ou émission."""
+            api = current_title(n, max_age=10, wait=True)
+            song, visual = rf_now.get(i["url"], (False, ""))
+            if song:
+                return api, visual
+            r = recog.get(n)
+            if r and time.time() - r[0] < RECOG_TTL:
+                return r[1], r[2]
+            return api, ""
+
+        def recognize():
+            if not shazam_sig:
+                return
+            stop.wait(14)
+            while not stop.is_set():
+                if not rf_now.get(i["url"], (False, ""))[0]:
+                    done = sorted(recdir.glob("r*.raw"), key=lambda f: f.stat().st_mtime)[:-1]
+                    if done and done[-1].stat().st_size > 16000 * 2 * 10:
+                        try:
+                            r = shazam_sig.recognize(done[-1].read_bytes())
+                            if r and r["title"]:
+                                t = f"{r['artist']} - {r['title']}" if r["artist"] else r["title"]
+                                recog[n] = (time.time(), t, r["cover"])
+                        except Exception as e:
+                            print("shazam", n, e, file=sys.stderr, flush=True)
+                stop.wait(40)
+
         def refresh():
-            last = title
-            while not stop.wait(15):
-                t = current_title(n, max_age=10, wait=True)
-                if t != last:
-                    last = t
+            last = (title, "")
+            while not stop.wait(10):
+                cur = shown()
+                if cur != last:
+                    last = cur
                     try:
-                        render(t)
+                        render(*cur)
                     except Exception:
                         pass
 
+        threading.Thread(target=recognize, daemon=True).start()
         threading.Thread(target=refresh, daemon=True).start()
         self.close_connection = True
         try:
@@ -343,8 +403,9 @@ class H(BaseHTTPRequestHandler):
             stop.set()
             proc.kill()
             proc.wait()
-            for f in (frame, frame.with_suffix(".tmp")):
+            for f in (frame, frame.with_suffix(".tmp"), *recdir.glob("*")):
                 f.unlink(missing_ok=True)
+            recdir.rmdir()
 
     def do_HEAD(self):
         self.do_GET()
