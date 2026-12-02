@@ -326,23 +326,27 @@ class H(BaseHTTPRequestHandler):
             tmp.write_bytes(data)
             os.replace(tmp, frame)
 
-        title = titles.get(n, (0, ""))[1]
-        render(title)
+        r0 = recog.get(n)
+        fresh = r0 and time.time() - r0[0] < RECOG_TTL
+        title = r0[1] if fresh else titles.get(n, (0, ""))[1]
+        render(title, r0[2] if fresh else "")  # dernier morceau reconnu : affiché tout de suite
         current_title(n)  # lance la recherche du titre sans retarder le démarrage
         recdir = CACHE / f"rec-{frame.stem}"
         recdir.mkdir(exist_ok=True)
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
                "-user_agent", "VLC/3.0.20 LibVLC/3.0.20", "-reconnect", "1", "-reconnect_streamed", "1",
                "-reconnect_delay_max", "5", "-i", i["url"],
-               "-f", "image2", "-loop", "1", "-framerate", "1", "-i", str(frame),
-               "-map", "1:v", "-map", "0:a:0", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
+               "-thread_queue_size", "1", "-f", "image2", "-loop", "1", "-framerate", "1", "-i", str(frame),
+               "-map", "1:v", "-map", "0:a:0", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage,zerolatency",
                "-pix_fmt", "yuv420p", "-r", "1", "-g", "2", "-c:a", "aac", "-b:a", "192k",
                "-f", "mpegts", "pipe:1",
-               # extraits de 12 s en PCM 16 kHz pour la reconnaissance
+               # extraits de 4 s en PCM 16 kHz pour la reconnaissance (3-4 s suffisent à Shazam)
                "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "segment",
-               "-segment_time", "12", "-segment_format", "s16le", "-segment_wrap", "3", str(recdir / "r%d.raw")]
+               "-segment_time", "4", "-segment_format", "s16le", "-segment_wrap", "5", str(recdir / "r%d.raw")]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        t0 = time.time()
         stop = threading.Event()
+        changed = threading.Event()
 
         def shown():
             """(titre, pochette) : morceau Radio France > reconnaissance récente > titre du flux ou émission."""
@@ -356,25 +360,44 @@ class H(BaseHTTPRequestHandler):
             return api, ""
 
         def recognize():
+            """Premier essai dès 4 s de son, puis sur 8 s (deux extraits) ; ensuite toutes les 30 s."""
             if not shazam_sig:
                 return
-            stop.wait(14)
+            tries = 0
             while not stop.is_set():
-                if not rf_now.get(i["url"], (False, ""))[0]:
-                    done = sorted(recdir.glob("r*.raw"), key=lambda f: f.stat().st_mtime)[:-1]
-                    if done and done[-1].stat().st_size > 16000 * 2 * 10:
-                        try:
-                            r = shazam_sig.recognize(done[-1].read_bytes())
-                            if r and r["title"]:
-                                t = f"{r['artist']} - {r['title']}" if r["artist"] else r["title"]
-                                recog[n] = (time.time(), t, r["cover"])
-                        except Exception as e:
-                            print("shazam", n, e, file=sys.stderr, flush=True)
-                stop.wait(40)
+                if rf_now.get(i["url"], (False, ""))[0]:
+                    stop.wait(30)
+                    continue
+                done = sorted(recdir.glob("r*.raw"), key=lambda f: f.stat().st_mtime)[:-1]  # le dernier est en cours
+                want = 1 if tries == 0 else 2
+                if len(done) < want:
+                    stop.wait(0.5)
+                    continue
+                pcm = b"".join(f.read_bytes() for f in done[-want:])
+                ok = False
+                try:
+                    r = shazam_sig.recognize(pcm)
+                    if r and r["title"]:
+                        t = f"{r['artist']} - {r['title']}" if r["artist"] else r["title"]
+                        recog[n] = (time.time(), t, r["cover"])
+                        print(f"reconnu {n} en {time.time() - t0:.1f} s : {t}", file=sys.stderr, flush=True)
+                        changed.set()
+                        ok = True
+                except Exception as e:
+                    print("shazam", n, e, file=sys.stderr, flush=True)
+                if not ok:
+                    print(f"non reconnu {n} à {time.time() - t0:.1f} s ({len(pcm) // 32000} s de son)", file=sys.stderr, flush=True)
+                tries += 1
+                # échec au démarrage : nouvel essai dès l'extrait suivant ; sinon rythme normal
+                stop.wait(30 if ok or tries > 4 else 4)
 
         def refresh():
             last = (title, "")
-            while not stop.wait(10):
+            while not stop.is_set():
+                changed.wait(10)
+                changed.clear()
+                if stop.is_set():
+                    break
                 cur = shown()
                 if cur != last:
                     last = cur
@@ -401,6 +424,7 @@ class H(BaseHTTPRequestHandler):
             pass
         finally:
             stop.set()
+            changed.set()
             proc.kill()
             proc.wait()
             for f in (frame, frame.with_suffix(".tmp"), *recdir.glob("*")):
